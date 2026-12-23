@@ -1,19 +1,20 @@
 #!/bin/sh
-# install.sh - put a staged Soloist kit in place on Yandex Station Lite 1 (busybox sh).
+# install.sh - put a staged Soloist kit in place on Yandex Station Midi (busybox sh).
 # Normally run by deploy.py from the PC; by hand:
-#   sh /bkupgrade/data/local/opt/soloist.new/install.sh [--no-start] [--keep-old]
+#   sh /data/local/opt/soloist.new/install.sh [--no-start] [--keep-old]
 # The kit must already be in the staging dir (this script's dir).
 # Before anything changes: MANIFEST.sha256 check, trial run of soloist and
 # pulseaudio --version from the staging dir, key and settings carried over.
 # Then: stop the running service -> copy data/ (Spotify login) -> swap the
-# directories -> back up and replace /etc/init.d/S97soloist (rootfs rw only for
+# directories -> back up and replace /etc/init.d/S98soloist (rootfs rw only for
 # the copy, read-only again is checked) -> start. Any failure after the stop
 # rolls back: old directory, old init script, rootfs read-only, old service
 # started again. Exit 1 = failed and rolled back, 2 = rollback incomplete.
 set -u
 STAGE=$(cd "$(dirname "$0")" && pwd)
-TARGET=${TARGET:-/bkupgrade/data/local/opt/soloist}
+TARGET=${TARGET:-/data/local/opt/soloist}
 INIT_DIR=${INIT_DIR:-/etc/init.d}
+INIT_NAME=${INIT_NAME:-S98soloist}
 ROOT_MOUNTS=${ROOT_MOUNTS:-/proc/mounts}
 START=1; KEEP_OLD=""
 for a; do
@@ -23,9 +24,9 @@ for a; do
         *) echo "usage: install.sh [--no-start] [--keep-old]" >&2; exit 2 ;;
     esac
 done
-INIT="$INIT_DIR/S97soloist"
+INIT="$INIT_DIR/$INIT_NAME"
 OLD="$TARGET.old"
-INIT_BAK="$TARGET.S97soloist.prev"
+INIT_BAK="$TARGET.$INIT_NAME.prev"
 LOCK="$TARGET.lock"
 WAS_RUNNING=""; OLD_MOVED=""; NEW_IN=""; INIT_TOUCHED=""; INIT_EXISTED=""; ROOT_WAS_RO=""
 
@@ -115,18 +116,18 @@ carry etc/soloist.conf || die "could not copy etc/soloist.conf from $TARGET"
 [ -s "$STAGE/etc/api.key" ] || die "no Soloist API key: give one to deploy.py (--key) or put it in $STAGE/etc/api.key"
 chmod 600 "$STAGE/etc/api.key" || die "chmod api.key failed"
 APLAY=$(O="$STAGE"; . "$STAGE/lib.sh"; echo "$APLAY")
+LD=$(O="$STAGE"; . "$STAGE/lib.sh"; echo "$LD_SO")
 [ -x "$APLAY" ] || die "$APLAY not found (the station's own player)"
-chmod 755 "$STAGE"/*.sh "$STAGE/S97soloist" "$STAGE/bin/soloist" "$STAGE/bin/pulseaudio" \
-    "$STAGE/lib/ld-linux-armhf.so.3" || die "chmod failed"
-LD="$STAGE/lib/ld-linux-armhf.so.3"
+[ -e "$LD" ] || die "$LD not found in kit"
+chmod 755 "$STAGE"/*.sh "$STAGE/$INIT_NAME" "$STAGE/bin/soloist" "$STAGE/bin/pulseaudio" "$LD" || die "chmod failed"
 v=$("$LD" --library-path "$STAGE/lib" "$STAGE/bin/soloist" --version 2>&1) ||
     die "soloist does not start from the kit: $v"
 say "soloist --version: $v"
 p=$("$LD" --library-path "$STAGE/lib" "$STAGE/bin/pulseaudio" --version 2>&1) ||
     die "pulseaudio does not start from the kit: $p"
 say "pulseaudio --version: $p"
-sed "s#@O@#$TARGET#" "$STAGE/S97soloist" > "$STAGE/S97soloist.tmp" &&
-    mv -f "$STAGE/S97soloist.tmp" "$STAGE/S97soloist" && chmod 755 "$STAGE/S97soloist" ||
+sed "s#@O@#$TARGET#" "$STAGE/$INIT_NAME" > "$STAGE/$INIT_NAME.tmp" &&
+    mv -f "$STAGE/$INIT_NAME.tmp" "$STAGE/$INIT_NAME" && chmod 755 "$STAGE/$INIT_NAME" ||
     die "could not prepare the init script"
 root_is_ro && ROOT_WAS_RO=1
 
@@ -153,7 +154,7 @@ NEW_IN=1
 say "kit in place: $TARGET"
 
 # --- 4. init script ----------------------------------------------------------------------
-GEN="$TARGET/S97soloist"
+GEN="$TARGET/$INIT_NAME"
 if [ -e "$INIT" ] && cmp -s "$GEN" "$INIT"; then
     say "$INIT unchanged"
 else
@@ -169,8 +170,8 @@ fi
 # --- 5. start: the process must come up; login is only reported ------------------------
 if [ -n "$START" ]; then
     RUN=$(O="$TARGET"; . "$TARGET/lib.sh"; echo "$RUN")
-    N0=$(wc -l < "$RUN/svc.log" 2>/dev/null || echo 0)
-    newlog() { tail -n +$((N0 + 1)) "$RUN/svc.log" 2>/dev/null; }
+    N0=$([ -r "$RUN/svc.log" ] && wc -l < "$RUN/svc.log" || echo 0)
+    newlog() { [ -r "$RUN/svc.log" ] && tail -n +$((N0 + 1)) "$RUN/svc.log"; }
     "$INIT" start || { say "$INIT start failed"; rollback; }
     i=0
     while [ $i -lt 240 ]; do

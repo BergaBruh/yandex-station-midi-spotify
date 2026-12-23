@@ -1,10 +1,35 @@
 # build output and downloads (Debian packages, Soloist archive)
 kit/
+kit-*/
+.cache/
 *.deb
 soloist-*.tar.gz
-# the Soloist API key must never be committed
+soloist_*.tar.gz
+soloist.bin
+
+# secrets, API keys, credentials, SSH keys, and local configs must never be committed
 *.key
 api.key
+api_key
+key
+credentials/
+data/
 soloist.conf
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+authorized_keys
+
+# logs, backups, Python bytecode, and OS clutter
+*.log
+*.bak
+*.orig
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

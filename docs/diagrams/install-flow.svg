@@ -37,7 +37,7 @@
   <line x1="245" y1="278" x2="245" y2="316" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
   <line x1="245" y1="378" x2="245" y2="416" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
   <path d="M 430 454 L 475 454 L 475 143 L 518 143" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
-  <text x="471" y="300" fill="#22d3ee" font-size="8" font-weight="600" text-anchor="middle" transform="rotate(-90 471 300)">ADB по Wi-Fi</text>
+  <text x="471" y="300" fill="#22d3ee" font-size="8" font-weight="600" text-anchor="middle" transform="rotate(-90 471 300)">SSH / ADB по Wi-Fi</text>
   <line x1="655" y1="176" x2="655" y2="204" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
   <line x1="655" y1="266" x2="655" y2="294" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
   <line x1="655" y1="356" x2="655" y2="384" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
@@ -53,7 +53,7 @@
   <rect x="60" y="110" width="175" height="56" rx="6" fill="#0f172a"/>
   <rect x="60" y="110" width="175" height="56" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="147" y="134" class="n" text-anchor="middle">deb.debian.org</text>
-  <text x="147" y="151" class="s" text-anchor="middle">trixie armhf, ~130 .deb</text>
+  <text x="147" y="151" class="s" text-anchor="middle">trixie arm64, ~134 .deb</text>
 
   <rect x="255" y="110" width="175" height="56" rx="6" fill="#0f172a"/>
   <rect x="255" y="110" width="175" height="56" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
@@ -68,8 +68,8 @@
 
   <rect x="60" y="318" width="370" height="60" rx="6" fill="#0f172a"/>
   <rect x="60" y="318" width="370" height="60" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="245" y="342" class="n" text-anchor="middle">kit/ · ~40 МБ</text>
-  <text x="245" y="359" class="s" text-anchor="middle">lib/ glibc 2.41, Soloist, скрипты, MANIFEST.sha256</text>
+  <text x="245" y="342" class="n" text-anchor="middle">kit/ · ~48 МБ</text>
+  <text x="245" y="359" class="s" text-anchor="middle">lib/ glibc 2.41 arm64, Soloist, скрипты, MANIFEST.sha256</text>
 
   <rect x="60" y="418" width="370" height="72" rx="6" fill="#0f172a"/>
   <rect x="60" y="418" width="370" height="72" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
@@ -91,7 +91,7 @@
 
   <rect x="520" y="296" width="270" height="60" rx="6" fill="#0f172a"/>
   <rect x="520" y="296" width="270" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
-  <text x="655" y="320" class="n" text-anchor="middle">3. Каталог + S97soloist</text>
+  <text x="655" y="320" class="n" text-anchor="middle">3. Каталог + S98soloist</text>
   <text x="655" y="337" class="s" text-anchor="middle">rootfs: rw → копия → cmp → ro</text>
 
   <rect x="520" y="386" width="270" height="60" rx="6" fill="#0f172a"/>
@@ -101,7 +101,7 @@
 
   <rect x="520" y="466" width="270" height="42" rx="6" fill="#0f172a"/>
   <rect x="520" y="466" width="270" height="42" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="655" y="483" class="n" text-anchor="middle">Spotify: «Станция Лайт»</text>
+  <text x="655" y="483" class="n" text-anchor="middle">Spotify: «Станция Миди»</text>
   <text x="655" y="498" class="s" text-anchor="middle">вход проверяется в приложении</text>
 
   <rect x="830" y="206" width="120" height="240" rx="6" fill="#0f172a"/>
@@ -135,5 +135,5 @@
 
   <!-- 8. title -->
   <text x="30" y="38" fill="#ffffff" font-size="16" font-weight="700">Как ставится комплект</text>
-  <text x="30" y="58" fill="#94a3b8" font-size="9">сборка на компьютере → установка по ADB → откат при любой ошибке после остановки старой версии</text>
+  <text x="30" y="58" fill="#94a3b8" font-size="9">сборка на компьютере → установка по SSH или ADB → откат при любой ошибке после остановки старой версии</text>
 </svg>

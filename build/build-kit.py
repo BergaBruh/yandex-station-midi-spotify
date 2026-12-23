@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Build the Spotify Soloist kit for Yandex Station Lite 1 (yandexmicro) on a PC.
+"""Build the Spotify Soloist kit for Yandex Station Midi (arm64) or Lite (armhf) on a PC.
 
 Python 3.8+, standard library only; works on Windows, Linux and macOS (no dpkg,
 no Docker). Steps:
-  1. Debian index: dists/<dist>/InRelease -> SHA256 of main/binary-armhf/Packages.xz
+  1. Debian index: dists/<dist>/InRelease -> SHA256 of main/binary-<arch>/Packages.xz
      (signature checked only with --keyring; otherwise trust = HTTPS + hash chain).
-  2. Dependency closure of libc6, libpulse0 and pulseaudio with Debian version
-     constraints, alternatives and Provides; unsatisfiable -> error.
+  2. Dependency closure of libc6, libatomic1, libpulse0 and pulseaudio with Debian
+     version constraints, alternatives and Provides; unsatisfiable -> error.
   3. Download the .deb files, each checked against the SHA256 from Packages.
   4. Extract only library and program files of data.tar.* into a fresh directory.
   5. ELF DT_NEEDED closure (RUNPATH/RPATH honoured) of soloist, pulseaudio,
-     module-pipe-sink and module-native-protocol-unix; anything unresolved -> error.
-  6. Lay out the kit exactly as /bkupgrade/data/local/opt/soloist with MANIFEST.sha256.
+     module-pipe-sink and module-native-protocol-unix, plus dlopen()ed libs;
+     anything unresolved -> error.
+  6. Lay out the kit for /data/local/opt/soloist (Midi) with MANIFEST.sha256.
 Soloist itself is downloaded from Spotify's CDN (or given with --soloist) and is
 never stored in the repository.
 
-usage: build-kit.py [--out kit] [--cache .cache] [--dist trixie]
+usage: build-kit.py [--arch arm64|armhf] [--out kit] [--cache .cache] [--dist trixie]
                     [--mirror URL | --snapshot 20261108T000000Z]
                     [--soloist FILE_OR_URL] [--keyring debian-archive-keyring.gpg]
 """
@@ -34,8 +35,33 @@ import tarfile
 import time
 import urllib.request
 
-SOLOIST_URL = "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz"
-ROOTS = ["libc6", "libpulse0", "pulseaudio"]
+ARCHES = {
+    "arm64": {
+        "deb_arch": "arm64",
+        "elf_class": 2,           # ELF64
+        "elf_machine": 183,       # EM_AARCH64
+        "hardfloat": False,
+        "soloist_url": "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz",
+        "soloist_tar": "soloist_release_arm64.tar.gz",
+        "lib_dirs": ["/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu", "/usr/lib", "/lib"],
+        "loader": "ld-linux-aarch64.so.1",
+        "desc": "ARM64 (aarch64)",
+    },
+    "armhf": {
+        "deb_arch": "armhf",
+        "elf_class": 1,           # ELF32
+        "elf_machine": 40,        # EM_ARM
+        "hardfloat": True,
+        "soloist_url": "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz",
+        "soloist_tar": "soloist_release_arm32.tar.gz",
+        "lib_dirs": ["/usr/lib/arm-linux-gnueabihf", "/lib/arm-linux-gnueabihf", "/usr/lib", "/lib"],
+        "loader": "ld-linux-armhf.so.3",
+        "desc": "ARM hard-float (armhf)",
+    },
+}
+DEFAULT_ARCH = "arm64"
+SOLOIST_URL = ARCHES[DEFAULT_ARCH]["soloist_url"]
+ROOTS = ["libc6", "libatomic1", "libpulse0", "pulseaudio"]
 # Packages that carry no shared library or program we run (maintainer scripts,
 # tools, data, daemons). They are not downloaded; the ELF closure below fails
 # loudly if one of them was needed after all.
@@ -48,14 +74,15 @@ SKIP = {
 }
 ELF_ENTRIES = ["/usr/bin/pulseaudio", "@MODULES@/module-pipe-sink.so",
                "@MODULES@/module-native-protocol-unix.so"]
-# glibc itself dlopen()s libgcc_s for pthread_cancel/pthread_exit and backtraces;
-# no ELF lists it in DT_NEEDED, so it is added explicitly (error if absent).
-DLOPEN_LIBS = ["libgcc_s.so.1"]
-LIB_DIRS = ["/usr/lib/arm-linux-gnueabihf", "/lib/arm-linux-gnueabihf", "/usr/lib", "/lib"]
+# Libraries loaded via dlopen() at runtime rather than listed in DT_NEEDED:
+# - libgcc_s.so.1: loaded by glibc for pthread_cancel/pthread_exit and backtraces;
+# - libpulse.so.0: loaded by arm64 soloist at runtime for PulseAudio output.
+DLOPEN_LIBS = ["libgcc_s.so.1", "libpulse.so.0"]
+LIB_DIRS = ARCHES[DEFAULT_ARCH]["lib_dirs"]
 DEVICE_FILES = ["lib.sh", "soloist-svc.sh", "audio-gate.sh", "spotify-voice.sh", "volume-sync.sh",
-                "run-pulse.sh", "run-soloist.sh", "install.sh", "S97soloist"]
+                "run-pulse.sh", "run-soloist.sh", "soloist-ctl.sh", "install.sh", "S98soloist"]
 DEVICE_ETC = ["soloist.pa.in", "soloist.conf.example"]
-UA = {"User-Agent": "station-lite-soloist-build/1"}
+UA = {"User-Agent": "station-midi-soloist-build/1"}
 
 
 class BuildError(Exception):
@@ -253,9 +280,9 @@ def verify_signature(path, keyring):
     raise BuildError("--keyring given but neither gpgv nor gpg is installed")
 
 
-def load_index(mirror, dist, cache, keyring=None):
+def load_index(mirror, dist, cache, keyring=None, deb_arch=DEFAULT_ARCH):
     raw = fetch(f"{mirror}/dists/{dist}/InRelease")
-    path = os.path.join(cache, f"{dist}-InRelease")
+    path = os.path.join(cache, f"{dist}-{deb_arch}-InRelease")
     with open(path, "wb") as f:
         f.write(raw)
     if keyring:
@@ -264,17 +291,18 @@ def load_index(mirror, dist, cache, keyring=None):
     else:
         say("InRelease: signature NOT checked (no --keyring); trusting HTTPS + SHA256 chain")
     rel = parse_stanzas(inrelease_content(raw))[0]
+    pkg_rel = f"main/binary-{deb_arch}/Packages.xz"
     want = None
     for line in rel.get("SHA256", "").splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[2] == "main/binary-armhf/Packages.xz":
+        if len(parts) == 3 and parts[2] == pkg_rel:
             want = parts[0]
     if not want:
-        raise BuildError("InRelease has no SHA256 for main/binary-armhf/Packages.xz")
-    xz = fetch(f"{mirror}/dists/{dist}/main/binary-armhf/Packages.xz")
+        raise BuildError(f"InRelease has no SHA256 for {pkg_rel}")
+    xz = fetch(f"{mirror}/dists/{dist}/{pkg_rel}")
     if sha256(xz) != want:
         raise BuildError("Packages.xz SHA256 does not match InRelease")
-    say(f"Packages.xz: {len(xz)} bytes, SHA256 OK; release {rel.get('Version', '?')} of {rel.get('Date', '?')}")
+    say(f"Packages.xz ({deb_arch}): {len(xz)} bytes, SHA256 OK; release {rel.get('Version', '?')} of {rel.get('Date', '?')}")
     return Index(lzma.decompress(xz).decode("utf-8")), rel
 
 
@@ -400,19 +428,28 @@ def elf_info(path):
     d = readb(path)
     if d[:4] != b"\x7fELF":
         raise BuildError(f"{path}: not an ELF file")
-    if d[4] != 1 or d[5] != 1:
-        raise BuildError(f"{path}: not a 32-bit little-endian ELF")
+    e_class, e_data = d[4], d[5]
+    if e_class not in (1, 2) or e_data != 1:
+        raise BuildError(f"{path}: not a 32/64-bit little-endian ELF")
     machine, = struct.unpack_from("<H", d, 0x12)
-    flags, = struct.unpack_from("<I", d, 0x24)
-    shoff, = struct.unpack_from("<I", d, 0x20)
-    shentsize, shnum = struct.unpack_from("<HH", d, 0x2E)
-    secs = [struct.unpack_from("<IIIIIIIIII", d, shoff + i * shentsize) for i in range(shnum)]
+    if e_class == 1:
+        shoff, = struct.unpack_from("<I", d, 0x20)
+        flags, = struct.unpack_from("<I", d, 0x24)
+        shentsize, shnum = struct.unpack_from("<HH", d, 0x2E)
+        secs = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+        dyn_fmt, dyn_step = "<iI", 8
+    else:
+        shoff, = struct.unpack_from("<Q", d, 0x28)
+        flags, = struct.unpack_from("<I", d, 0x30)
+        shentsize, shnum = struct.unpack_from("<HH", d, 0x3A)
+        secs = [struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * shentsize) for i in range(shnum)]
+        dyn_fmt, dyn_step = "<qQ", 16
     needed, soname, runpath = [], None, []
     dyn = next((s for s in secs if s[1] == 6), None)  # SHT_DYNAMIC
     if dyn is not None:
         so = secs[dyn[6]][4]
-        for off in range(dyn[4], dyn[4] + dyn[5], 8):
-            tag, val = struct.unpack_from("<iI", d, off)
+        for off in range(dyn[4], dyn[4] + dyn[5], dyn_step):
+            tag, val = struct.unpack_from(dyn_fmt, d, off)
             if tag == 0:
                 break
             if tag in (1, 14, 15, 29):
@@ -423,24 +460,27 @@ def elf_info(path):
                     soname = s
                 else:
                     runpath.extend(x for x in s.split(":") if x)
-    return {"machine": machine, "hardfloat": bool(flags & 0x400), "needed": needed,
-            "soname": soname, "runpath": runpath}
+    return {"class": e_class, "machine": machine, "hardfloat": bool(flags & 0x400),
+            "needed": needed, "soname": soname, "runpath": runpath}
 
 
-def check_armhf(path, what):
+def check_arch(path, what, arch=DEFAULT_ARCH):
+    ac = ARCHES[arch]
     i = elf_info(path)
-    if i["machine"] != 40 or not i["hardfloat"]:
-        raise BuildError(f"{what}: not an ARM hard-float (armhf) ELF")
+    if i["class"] != ac["elf_class"] or i["machine"] != ac["elf_machine"] or (
+            ac["hardfloat"] and not i["hardfloat"]):
+        raise BuildError(f"{what}: not an {ac['desc']} ELF")
     return i
 
 
-def elf_closure(rootfs, entries):
+def elf_closure(rootfs, entries, arch=DEFAULT_ARCH):
     """entries: [(label, root_path_or_None, host_path)] -> {soname: host_path}.
     Raises BuildError listing every unresolved soname."""
+    lib_dirs = ARCHES[arch]["lib_dirs"]
     libs, unresolved, queue = {}, {}, list(entries)
     while queue:
         label, rpath, host = queue.pop()
-        info = check_armhf(host, label)
+        info = check_arch(host, label, arch)
         dirs = []
         for rp in info["runpath"]:
             if "$ORIGIN" in rp or "${ORIGIN}" in rp:
@@ -452,7 +492,7 @@ def elf_closure(rootfs, entries):
             if dep in libs:
                 continue
             hit = None
-            for d in dirs + LIB_DIRS:
+            for d in dirs + lib_dirs:
                 hit = rootfs.resolve(posixpath.join(d, dep))
                 if hit:
                     break
@@ -473,10 +513,13 @@ def dlopen_hints(path, shipped):
     return sorted(n for n in names if n not in shipped and not n.endswith(".so"))
 
 
-def verify_kit(out):
+def verify_kit(out, arch=DEFAULT_ARCH):
     """The kit as shipped: every ELF under bin/, lib/, modules/ finds each
     DT_NEEDED in lib/ (that is the loader's --library-path on the station)."""
     have = set(os.listdir(os.path.join(out, "lib")))
+    loader = ARCHES[arch]["loader"]
+    if loader not in have:
+        raise BuildError(f"kit check: dynamic loader {loader} not in lib/")
     missing = []
     for d in ("bin", "lib", "modules"):
         for f in sorted(os.listdir(os.path.join(out, d))):
@@ -487,23 +530,24 @@ def verify_kit(out):
         raise BuildError("kit check: not in lib/: " + "; ".join(missing))
 
 
-def check_armhf_bytes(data, cache):
-    p = os.path.join(cache, "soloist.check")
+def check_arch_bytes(data, cache, arch=DEFAULT_ARCH):
+    p = os.path.join(cache, f"soloist-{arch}.check")
     with open(p, "wb") as f:
         f.write(data)
-    check_armhf(p, "soloist")
+    check_arch(p, "soloist", arch)
 
 
 # --- Soloist ------------------------------------------------------------------------------
-def get_soloist(src, cache):
+def get_soloist(src, cache, arch=DEFAULT_ARCH):
+    ac = ARCHES[arch]
     if src and os.path.isfile(src):
         data = readb(src)
         origin = os.path.abspath(src)
     else:
-        url = src or SOLOIST_URL
+        url = src or ac["soloist_url"]
         data = fetch(url, timeout=300)
         origin = url
-        with open(os.path.join(cache, "soloist_release_arm32.tar.gz"), "wb") as f:
+        with open(os.path.join(cache, ac["soloist_tar"]), "wb") as f:
             f.write(data)
     if data[:4] == b"\x7fELF":
         return data, origin
@@ -545,30 +589,31 @@ def layout(out, soloist, rootfs, libs, modules, device_dir, info):
         for fn in fns:
             p = os.path.join(dp, fn)
             rel = os.path.relpath(p, out).replace(os.sep, "/")
-            lines.append(f"{sha256(open(p, 'rb').read())}  ./{rel}")
+            lines.append(f"{sha256(readb(p))}  ./{rel}")
     put("MANIFEST.sha256", ("\n".join(sorted(lines, key=lambda l: l[66:])) + "\n").encode())
     return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(out) for f in fs)
 
 
 def build(a):
+    ac = ARCHES[a.arch]
     os.makedirs(a.cache, exist_ok=True)
     mirror = f"https://snapshot.debian.org/archive/debian/{a.snapshot}" if a.snapshot else a.mirror.rstrip("/")
-    index, rel = load_index(mirror, a.dist, a.cache, a.keyring)
+    index, rel = load_index(mirror, a.dist, a.cache, a.keyring, ac["deb_arch"])
     chosen = resolve(index, ROOTS, SKIP)
-    say(f"dependency closure: {len(chosen)} packages, "
+    say(f"dependency closure ({a.arch}): {len(chosen)} packages, "
         f"{sum(int(s.get('Size', 0)) for s in chosen.values()) // 1048576} MB to download")
     debs = download_debs(mirror, chosen, a.cache)
     say(f"downloaded and checked {len(debs)} .deb (SHA256 from Packages)")
-    rootdir = os.path.join(a.cache, "root")
+    rootdir = os.path.join(a.cache, f"root-{a.arch}")
     rootfs = Root(rootdir, extract(debs.values(), rootdir))
     mdirs = rootfs.glob_dir("/usr/lib/pulse-*/modules")
     if len(mdirs) != 1:
         raise BuildError(f"expected one PulseAudio modules dir, found {mdirs}")
-    soloist, origin = get_soloist(a.soloist, a.cache)
-    check_armhf_bytes(soloist, a.cache)
+    soloist, origin = get_soloist(a.soloist, a.cache, a.arch)
+    check_arch_bytes(soloist, a.cache, a.arch)
     if a.soloist_sha256 and sha256(soloist) != a.soloist_sha256.lower():
         raise BuildError(f"soloist SHA256 {sha256(soloist)} != expected {a.soloist_sha256}")
-    spath = os.path.join(a.cache, "soloist.bin")
+    spath = os.path.join(a.cache, f"soloist-{a.arch}.bin")
     with open(spath, "wb") as f:
         f.write(soloist)
     entries = [("soloist", None, spath)]
@@ -581,32 +626,36 @@ def build(a):
         entries.append((posixpath.basename(p), hit[0], hit[1]))
         if "/modules/" in p:
             modules[posixpath.basename(p)] = hit[1]
-    libs = elf_closure(rootfs, entries)
-    for so in DLOPEN_LIBS:
-        hit = next((h for h in (rootfs.resolve(posixpath.join(d, so)) for d in LIB_DIRS) if h), None)
+    libs = elf_closure(rootfs, entries, a.arch)
+    for so in list(DLOPEN_LIBS) + [ac["loader"]]:
+        if so in libs:
+            continue
+        hit = next((h for h in (rootfs.resolve(posixpath.join(d, so)) for d in ac["lib_dirs"]) if h), None)
         if not hit:
-            raise BuildError(f"{so} (loaded by glibc at run time) not found in the packages")
-        libs.update(elf_closure(rootfs, [(so, hit[0], hit[1])]))
+            raise BuildError(f"{so} (loaded at run time) not found in the packages")
         libs[so] = hit[1]
+        libs.update(elf_closure(rootfs, [(so, hit[0], hit[1])], a.arch))
     hints = dlopen_hints(spath, set(libs))
     info = [f"built {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
-            f"debian {a.dist} armhf from {mirror}, release {rel.get('Version', '?')} {rel.get('Date', '?')}",
+            f"debian {a.dist} {ac['deb_arch']} from {mirror}, release {rel.get('Version', '?')} {rel.get('Date', '?')}",
             f"soloist sha256 {sha256(soloist)} from {origin}",
             f"pulseaudio modules from {mdirs[0]}", "packages:"]
     info += [f"  {n} {chosen[n]['Version']} {chosen[n]['SHA256']}" for n in sorted(chosen)]
     size = layout(a.out, soloist, rootfs, libs, modules, a.device_dir, "\n".join(info) + "\n")
-    verify_kit(a.out)
+    verify_kit(a.out, a.arch)
     say(f"libraries: {len(libs)}; modules: {', '.join(sorted(modules))}")
     if hints:
         say("note: soloist mentions these libraries but does not link them (possible dlopen, "
             "not shipped): " + ", ".join(hints))
-    say(f"kit: {a.out} ({size / 1048576:.1f} MB), soloist sha256 {sha256(soloist)[:16]}...")
+    say(f"kit ({a.arch}): {a.out} ({size / 1048576:.1f} MB), soloist sha256 {sha256(soloist)[:16]}...")
     return 0
 
 
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--arch", choices=sorted(ARCHES), default=DEFAULT_ARCH,
+                   help=f"target architecture (default: {DEFAULT_ARCH} for Station Midi)")
     p.add_argument("--out", default="kit")
     p.add_argument("--cache", default=".cache")
     p.add_argument("--dist", default="trixie")

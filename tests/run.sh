@@ -22,10 +22,10 @@ setup() {
     O="$T/opt dir"; ST="$T/st"; B="$T/bin"
     mkdir -p "$ST" "$B" "$T/sb"
     : > "$ST/mounts"
-    echo "/dev/root / squashfs ro,relatime 0 0" > "$ST/rootmounts"
+    echo "/dev/root / ext4 ro,relatime 0 0" > "$ST/rootmounts"
     echo 1 > "$ST/cp15"
     printf '    inet 192.168.0.10/24 brd 192.168.0.255 scope global wlan0\n' > "$ST/addr.wlan0"
-    printf '    inet 169.254.12.34/16 brd 169.254.255.255 scope link p2p0\n' > "$ST/addr.p2p0"
+    printf '    inet 169.254.12.34/16 brd 169.254.255.255 scope global noprefixroute p2p0\n' > "$ST/addr.p2p0"
     write_stubs
     mk_kit "$O"
     cat > "$O/etc/soloist.conf" <<EOF
@@ -59,7 +59,7 @@ teardown() {
 }
 
 write_stubs() {
-    rm -f "$B/ip" "$B/mount" "$B/umount" "$B/nslookup" "$B/id"
+    rm -f "$B/ip" "$B/mount" "$B/umount" "$B/nslookup" "$B/id" "$B/uname"
     cat > "$B/ip" <<'EOF'
 #!/bin/sh
 # ip -4 addr show IF | ip addr del A dev IF | ip route
@@ -81,7 +81,7 @@ case "$*" in
     [ -e "$ST/remount-fail" ] && { echo "mount: permission denied" >&2; exit 1; }
     [ "$2" = remount,ro ] && [ -e "$ST/remount-ro-fail" ] && { echo "mount: / is busy" >&2; exit 1; }
     o=${2#remount,}
-    echo "/dev/root / squashfs $o,relatime 0 0" > "$ST/rootmounts"; exit 0 ;;
+    echo "/dev/root / ext4 $o,relatime 0 0" > "$ST/rootmounts"; exit 0 ;;
 esac
 [ -e "$ST/mount-fail" ] && { echo "mount: mounting tmpfs failed: Out of memory" >&2; exit 32; }
 for d; do :; done
@@ -100,7 +100,9 @@ if [ -e "\$ST/mv-fail" ] && [ "\$1" = "\$(cat "\$ST/mv-fail")" ]; then echo "mv:
 exec $realmv "\$@"
 EOF
     printf '#!/bin/sh\necho 0\n' > "$B/id"
-    # loader: ld-linux --library-path DIR PROG ARGS...
+    printf '#!/bin/sh\necho aarch64\n' > "$B/uname"
+    # loaders: ld-linux --library-path DIR PROG ARGS...
+    printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$T/sb/ld-linux-aarch64.so.1"
     printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$T/sb/ld-linux-armhf.so.3"
     cat > "$T/sb/pulseaudio" <<EOF
 #!$PY
@@ -128,9 +130,20 @@ st = os.environ["ST"]
 if "--version" in sys.argv:
     if os.path.exists(st + "/version-fail"):
         print("error while loading shared libraries: libpulse.so.0", file=sys.stderr); sys.exit(127)
-    print("1.3.10.51 build test"); sys.exit(0)
+    print("1.3.10.78 build test (linux/aarch64)"); sys.exit(0)
+if sys.argv[1:2] == ["setup-api-key"]:
+    if os.path.exists(st + "/has-setup-api-key"):
+        open(st + "/setup-key.stdin", "w").write(sys.stdin.read())
+        sys.exit(0)
+    sys.exit(2)
 if sys.argv[1:2] == ["ctl"]:
     a = sys.argv[2:sys.argv.index("-D")] if "-D" in sys.argv else sys.argv[2:]
+    if a[:2] == ["now", "--json"]:
+        vol = open(st + "/soloist-vol").read().strip() if os.path.exists(st + "/soloist-vol") else "100"
+        print('{"status":"playing","volume":' + vol + '}')
+        sys.exit(0)
+    if a[:1] == ["volume"] and len(a) >= 2:
+        open(st + "/soloist-vol", "w").write(a[1])
     open(st + "/ctl.log", "a").write(" ".join(a) + "\n"); sys.exit(0)
 open(st + "/soloist.args", "a").write("\0".join(sys.argv[1:]) + "\n")
 if os.path.exists(st + "/echo-key"):
@@ -155,13 +168,25 @@ EOF
     chmod +x "$B"/* "$T/sb"/*
 }
 
-mk_kit() {   # mk_kit DIR: device scripts + stub programs laid out like the real kit
+mk_kit() {   # mk_kit DIR [arm64|armhf]: device scripts + stub programs laid out like the real kit
+    arch=${2:-arm64}
     mkdir -p "$1/lib" "$1/bin" "$1/etc" "$1/modules"
-    cp "$SRC"/*.sh "$SRC/S97soloist" "$1/"
+    cp "$SRC"/*.sh "$SRC/S98soloist" "$1/"
     cp "$SRC/soloist.pa.in" "$SRC/soloist.conf.example" "$1/etc/"
-    cp "$T/sb/ld-linux-armhf.so.3" "$1/lib/"
+    if [ "$arch" = armhf ]; then
+        rm -f "$1/lib/ld-linux-aarch64.so.1"
+        cp "$T/sb/ld-linux-armhf.so.3" "$1/lib/"
+    else
+        rm -f "$1/lib/ld-linux-armhf.so.3"
+        cp "$T/sb/ld-linux-aarch64.so.1" "$1/lib/"
+    fi
     cp "$T/sb/pulseaudio" "$T/sb/soloist" "$1/bin/"
     [ -e "$1/etc/api.key" ] || echo "test-key-not-real" > "$1/etc/api.key"
+}
+
+use_armhf_kit() {
+    rm -f "$O/lib/ld-linux-aarch64.so.1"
+    cp "$T/sb/ld-linux-armhf.so.3" "$O/lib/"
 }
 
 procs_in_test() {   # pids started by this test: the command line names the temp dir,
@@ -185,7 +210,11 @@ wait_for() {   # wait_for SECONDS CONDITION...
     return 1
 }
 
-alive() { [ -n "$1" ] && [ -d "/proc/$1" ] && [ "$(awk '{print $3}' /proc/$1/stat 2>/dev/null)" != Z ]; }
+alive() {
+    [ -n "$1" ] && [ -r "/proc/$1/stat" ] || return 1
+    st=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $1}')
+    [ -n "$st" ] && [ "$st" != Z ]
+}
 
 start_svc() {
     sh "$O/soloist-svc.sh" > "$ST/svc.out" 2>&1 &
@@ -256,7 +285,7 @@ t_p2p0_keeps_non_ll() {
 }
 
 t_p2p0_drops_ll_only() {
-    printf '    inet 169.254.12.34/16 brd 169.254.255.255 scope link p2p0\n    inet 192.168.49.1/24 brd 192.168.49.255 scope global p2p0\n' > "$ST/addr.p2p0"
+    printf '    inet 169.254.12.34/16 brd 169.254.255.255 scope global noprefixroute p2p0\n    inet 192.168.49.1/24 brd 192.168.49.255 scope global p2p0\n' > "$ST/addr.p2p0"
     start_svc
     wait_for 20 soloist_started
     check "169.254.12.34 removed" eval '! has "$ST/addr.p2p0" "169.254.12.34"'
@@ -293,9 +322,21 @@ EOF
     stop_svc
 }
 
-# Requirement: stopping the service restores cp15_barrier to the value it
+# Requirement (Midi arm64): native 64-bit Soloist never touches cp15_barrier.
+t_arm64_leaves_cp15_untouched() {
+    echo 1 > "$ST/cp15"
+    start_svc
+    wait_for 20 soloist_started
+    check "cp15 still 1 while arm64 runs" eval '[ "$(cat "$ST/cp15")" = 1 ]'
+    check "no cp15.orig created" eval '[ ! -e "$T/run/cp15.orig" ]'
+    stop_svc
+    check "cp15 still 1 after stop" eval '[ "$(cat "$ST/cp15")" = 1 ]'
+}
+
+# Requirement (armhf): stopping the service restores cp15_barrier to the value it
 # had before, not to a hard-coded 1.
 t_cp15_restored() {
+    use_armhf_kit
     echo 0 > "$ST/cp15"
     start_svc
     wait_for 20 soloist_started
@@ -316,6 +357,12 @@ t_stop_leaves_nothing() {
     left=$(for p in $(procs_in_test); do tr '\0' ' ' < /proc/$p/cmdline; echo; done)
     check "no processes left${left:+: $left}" eval '[ -z "$left" ]'
     check "cache tmpfs unmounted" eval '! has "$ST/mounts" "$T/cache"'
+}
+
+# Requirement: soloist-ctl.sh runs soloist ctl with -D "$O/data" via the private loader.
+t_soloist_ctl_helper() {
+    sh "$O/soloist-ctl.sh" pause
+    check "ctl helper invoked pause" has "$ST/ctl.log" "^pause$"
 }
 
 # --- tests: voice watcher ------------------------------------------------------
@@ -405,8 +452,8 @@ t_gate_reaps_aplay() {
     for i in 1 2 3 4 5; do echo "I [x] : playing spotify:track:$i" >&7; sleep 0.6; done
     z=0
     for f in /proc/[0-9]*/stat; do
-        set -- $(cat "$f" 2>/dev/null)
-        [ "$4" = "$GP" ] && [ "$3" = Z ] && z=$((z+1))
+        set -- $(sed 's/.*) //' "$f" 2>/dev/null)
+        [ "$2" = "$GP" ] && [ "$1" = Z ] && z=$((z+1))
     done
     check "at most one zombie child (found $z)" eval '[ "$z" -le 1 ]'
     check "aplay was started each time" eval '[ "$(grep -c start "$ST/aplay.log")" -ge 4 ]'
@@ -431,19 +478,19 @@ old_install() {   # the current $O becomes an installed, running v1
     echo v1 > "$O/VERSION"
     mkdir -p "$O/data" "$T/initd"
     echo "login-blob" > "$O/data/credentials.json"
-    sed "s#@O@#$O#" "$O/S97soloist" > "$T/initd/S97soloist"; chmod 755 "$T/initd/S97soloist"
-    sed -i "s#@O@#$O#" "$O/S97soloist"
-    "$T/initd/S97soloist" start
+    sed "s#@O@#$O#" "$O/S98soloist" > "$T/initd/S98soloist"; chmod 755 "$T/initd/S98soloist"
+    sed -i "s#@O@#$O#" "$O/S98soloist"
+    "$T/initd/S98soloist" start
     wait_for 20 soloist_started
 }
 do_install() {
     TARGET="$O" INIT_DIR="$T/initd" ROOT_MOUNTS="$ST/rootmounts" sh "$STG/install.sh" "$@" > "$T/install.out" 2>&1
     IRC=$?
 }
-svc_running() { "$T/initd/S97soloist" status 2>/dev/null | grep -q "running:"; }
-root_ro() { grep -q " / squashfs ro," "$ST/rootmounts"; }
+svc_running() { "$T/initd/S98soloist" status 2>/dev/null | grep -q "running:"; }
+root_ro() { grep -q " / ext4 ro," "$ST/rootmounts"; }
 show_install() { sed 's/^/  > /' "$T/install.out"; }
-stop_all() { "$T/initd/S97soloist" stop > /dev/null 2>&1; }
+stop_all() { "$T/initd/S98soloist" stop > /dev/null 2>&1; }
 
 # Requirement: on a clean station the kit is installed, the init script gets
 # the real path, rootfs is read-only again and the service runs.
@@ -456,7 +503,7 @@ t_install_fresh() {
     check "install exit 0" eval '[ $IRC -eq 0 ]'
     check "v2 in place" eval '[ "$(cat "$O/VERSION" 2>/dev/null)" = v2 ]'
     check "staging dir gone" eval '[ ! -e "$STG" ]'
-    check "init script points to the install dir" eval 'grep -qxF "O=\"$O\"" "$T/initd/S97soloist"'
+    check "init script points to the install dir" eval 'grep -qxF "O=\"$O\"" "$T/initd/S98soloist"'
     check "rootfs remounted rw then ro" eval 'grep -q "remount,rw /" "$ST/mount.log" && grep -q "remount,ro /" "$ST/mount.log"'
     check "rootfs read-only again" root_ro
     check "api.key mode 600" eval '[ "$(stat -c %a "$O/etc/api.key")" = 600 ]'
@@ -510,8 +557,8 @@ t_install_manifest_mismatch() {
 # (directory, login, init script, running service) and rootfs stays read-only.
 t_install_remount_fails_rolls_back() {
     old_install
-    echo "# init of the previous version" >> "$T/initd/S97soloist"
-    cp "$T/initd/S97soloist" "$T/init.before"
+    echo "# init of the previous version" >> "$T/initd/S98soloist"
+    cp "$T/initd/S98soloist" "$T/init.before"
     mk_stage v2
     : > "$ST/remount-fail"
     do_install
@@ -519,7 +566,7 @@ t_install_remount_fails_rolls_back() {
     check "install fails" eval '[ $IRC -ne 0 ]'
     check "v1 back in place" eval '[ "$(cat "$O/VERSION")" = v1 ]'
     check "login data back" has "$O/data/credentials.json" "login-blob"
-    check "init script unchanged" cmp -s "$T/initd/S97soloist" "$T/init.before"
+    check "init script unchanged" cmp -s "$T/initd/S98soloist" "$T/init.before"
     check "rootfs read-only" root_ro
     check "old service running again" svc_running
     [ $BAD -eq 0 ] || show_install
@@ -530,15 +577,15 @@ t_install_remount_fails_rolls_back() {
 # old one; the previous init script is restored.
 t_install_start_fails_rolls_back() {
     old_install
-    echo "# init of the previous version" >> "$T/initd/S97soloist"
-    cp "$T/initd/S97soloist" "$T/init.before"
+    echo "# init of the previous version" >> "$T/initd/S98soloist"
+    cp "$T/initd/S98soloist" "$T/init.before"
     : > "$T/notadir"
     echo "CACHE_DIR=\"$T/notadir/cache\"" >> "$T/test.conf"   # v2 settings are broken
     mk_stage v2
     do_install
     check "install fails" eval '[ $IRC -ne 0 ]'
     check "v1 back in place" eval '[ "$(cat "$O/VERSION")" = v1 ]'
-    check "previous init script restored" cmp -s "$T/initd/S97soloist" "$T/init.before"
+    check "previous init script restored" cmp -s "$T/initd/S98soloist" "$T/init.before"
     check "rootfs read-only" root_ro
     check "old service running again" svc_running
     [ $BAD -eq 0 ] || show_install
@@ -546,9 +593,10 @@ t_install_start_fails_rolls_back() {
 }
 
 
-# Requirement: CP15 emulation knob missing or unreadable -> Soloist never starts
+# Requirement (armhf): CP15 emulation knob missing or unreadable -> Soloist never starts
 # (it would livelock), the service says why.
 t_cp15_missing_refuses() {
+    use_armhf_kit
     echo "CP15_FILE=\"$T/no-such-cp15\"" >> "$O/etc/soloist.conf"
     start_svc
     wait_for 25 eval '! alive $SVC'
@@ -558,9 +606,10 @@ t_cp15_missing_refuses() {
     stop_svc
 }
 
-# Requirement: if cp15_barrier cannot be written back, the original value is
+# Requirement (armhf): if cp15_barrier cannot be written back, the original value is
 # kept in cp15.orig and the log says so.
 t_cp15_restore_failure_kept() {
+    use_armhf_kit
     echo 0 > "$ST/cp15"
     start_svc
     wait_for 20 soloist_started
@@ -569,6 +618,18 @@ t_cp15_restore_failure_kept() {
     check "saved value kept" eval '[ "$(cat "$T/run/cp15.orig" 2>/dev/null)" = 0 ]'
     check "failure logged" has "$T/run/svc.log" "could not restore cp15_barrier to 0"
     chmod 644 "$ST/cp15"
+}
+
+# Requirement: Soloist 2.x stores the API key via setup-api-key so -k is not exposed in ps.
+t_setup_api_key_hides_from_ps() {
+    : > "$ST/has-setup-api-key"
+    start_svc
+    wait_for 20 soloist_started
+    args=$(tr '\0' '\n' < "$ST/soloist.args" 2>/dev/null)
+    check "setup-api-key received key on stdin" has "$ST/setup-key.stdin" "test-key-not-real"
+    check "no -k passed to soloist" eval '! echo "$args" | grep -qx -- "-k"'
+    check "key not in soloist argv" eval '! echo "$args" | grep -qF "test-key-not-real"'
+    stop_svc
 }
 
 # Requirement: a Soloist output line with the API key never reaches soloist.log.
@@ -620,7 +681,7 @@ t_install_parallel_refused() {
 # loudly instead of reporting success with rootfs writable.
 t_install_ro_restore_fails_reported() {
     old_install
-    echo "# init of the previous version" >> "$T/initd/S97soloist"
+    echo "# init of the previous version" >> "$T/initd/S98soloist"
     mk_stage v2
     : > "$ST/remount-ro-fail"
     do_install
@@ -633,9 +694,36 @@ t_install_ro_restore_fails_reported() {
 }
 
 
-# --- tests: volume follows Alice ----------------------------------------------------
-# Requirement: Soloist starts at Alice's volume (15 of 20 -> 75), not at its own 40.
+# --- tests: volume modes ------------------------------------------------------------
+# Requirement (Midi default): VOLUME_MODE=master starts Soloist at -i 100 and
+# does not attenuate Soloist when Alice's volume changes (ALSA Master handles it).
+t_volume_master_default() {
+    echo 4 > "$ST/alice-volume"; echo 0 > "$ST/alice-muted"
+    start_svc
+    wait_for 20 soloist_started
+    sleep 1.5
+    echo 15 > "$ST/alice-volume"
+    sleep 2
+    args=$(tr '\0' '\n' < "$ST/soloist.args" 2>/dev/null)
+    check "started with -i 100" eval 'echo "$args" | grep -A1 -x -- "-i" | grep -qx 100'
+    check "no ctl volume sent (no double attenuation)" eval '! has "$ST/ctl.log" "^volume"'
+    stop_svc
+}
+
+# Requirement (Midi pin mode): keeps Soloist pinned at 100% if changed from phone app.
+t_volume_pin_mode() {
+    echo "VOLUME_MODE=pin" >> "$O/etc/soloist.conf"
+    echo 45 > "$ST/soloist-vol"
+    start_svc
+    wait_for 20 soloist_started
+    wait_for 8 has "$ST/ctl.log" "^volume 100$"
+    check "pinned volume back to 100" has "$ST/ctl.log" "^volume 100$"
+    stop_svc
+}
+
+# Requirement (alice mode): Soloist starts at Alice's volume (15 of 20 -> 75).
 t_volume_initial_from_alice() {
+    echo "VOLUME_MODE=alice" >> "$O/etc/soloist.conf"
     echo 15 > "$ST/alice-volume"; echo 0 > "$ST/alice-muted"
     start_svc
     wait_for 20 soloist_started
@@ -644,9 +732,9 @@ t_volume_initial_from_alice() {
     stop_svc
 }
 
-# Requirement: when Alice's volume changes (buttons, "Алиса, громче"), Soloist
-# gets the same share; muting Alice mutes the music.
+# Requirement (alice mode): when Alice's volume changes, Soloist follows; mute -> 0.
 t_volume_follows_alice() {
+    echo "VOLUME_MODE=alice" >> "$O/etc/soloist.conf"
     echo 10 > "$ST/alice-volume"; echo 0 > "$ST/alice-muted"
     start_svc
     wait_for 20 soloist_started
@@ -660,8 +748,9 @@ t_volume_follows_alice() {
     stop_svc
 }
 
-# Requirement: an unreadable or garbled level changes nothing.
+# Requirement (alice mode): an unreadable or garbled level changes nothing.
 t_volume_garbage_ignored() {
+    echo "VOLUME_MODE=alice" >> "$O/etc/soloist.conf"
     printf 'x1\n' > "$ST/alice-volume"
     start_svc
     wait_for 20 soloist_started
@@ -672,7 +761,7 @@ t_volume_garbage_ignored() {
     stop_svc
 }
 
-# --- tests: deploy.py (fake adb runs the station side locally) ----------------------
+# --- tests: deploy.py (fake adb & fake ssh run the station side locally) ------------
 fake_adb() {
     cat > "$B/adb" <<'EOF'
 #!/bin/sh
@@ -691,11 +780,27 @@ esac
 EOF
     chmod +x "$B/adb"
 }
+fake_ssh() {
+    cat > "$B/ssh" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p|-o) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+# $1 is user@host, $2 is remote command
+shift
+exec sh -c "$1"
+EOF
+    chmod +x "$B/ssh"
+}
 deploy() { "$PY" "$HERE/../deploy.py" --serial fake --target "$O" "$@" > "$T/deploy.out" 2>&1; DRC=$?; }
+deploy_ssh() { "$PY" "$HERE/../deploy.py" --ssh root@fake --port 2222 --target "$O" "$@" > "$T/deploy.out" 2>&1; DRC=$?; }
 show_deploy() { sed 's/^/  > /' "$T/deploy.out"; }
 
-# Requirement: an upgrade copies only what changed and installs it.
-# (S97soloist is copied because the installed one carries the real path.)
+# Requirement: an upgrade over ADB copies only what changed and installs it.
 t_deploy_upgrade_copies_only_changes() {
     old_install
     fake_adb
@@ -703,10 +808,32 @@ t_deploy_upgrade_copies_only_changes() {
     mk_stage v2 "$T/kit"
     INIT_DIR="$T/initd" ROOT_MOUNTS="$ST/rootmounts" deploy --kit "$T/kit"
     check "deploy exit 0" eval '[ $DRC -eq 0 ]'
-    check "only VERSION and S97soloist copied" has "$T/deploy.out" "unchanged (hard links), 2 to copy"
+    check "only VERSION and S98soloist copied" has "$T/deploy.out" "unchanged (hard links), 2 to copy"
     check "v2 in place" eval '[ "$(cat "$O/VERSION")" = v2 ]'
     check "login data kept" has "$O/data/credentials.json" "login-blob"
     check "service running" svc_running
+    [ $BAD -eq 0 ] || show_deploy
+    stop_all
+}
+
+# Requirement: SSH transport works without scp (streams tar + key via stdin) for fresh install & upgrade.
+t_deploy_ssh_fresh_and_upgrade() {
+    cp "$O/etc/soloist.conf" "$T/test.conf"
+    rm -rf "$O"; mkdir -p "$T/initd"
+    fake_ssh
+    echo "ssh-secret-key" > "$T/my.key"
+    mk_stage v2 "$T/kit"
+    INIT_DIR="$T/initd" ROOT_MOUNTS="$ST/rootmounts" deploy_ssh --kit "$T/kit" --key "$T/my.key"
+    check "fresh SSH deploy exit 0" eval '[ $DRC -eq 0 ]'
+    check "v2 in place" eval '[ "$(cat "$O/VERSION")" = v2 ]'
+    check "api.key mode 600" eval '[ "$(stat -c %a "$O/etc/api.key")" = 600 ]'
+    check "api.key never echoed" eval '! has "$T/deploy.out" "ssh-secret-key"'
+    check "service running" svc_running
+    mk_stage v3 "$T/kit3"
+    INIT_DIR="$T/initd" ROOT_MOUNTS="$ST/rootmounts" deploy_ssh --kit "$T/kit3"
+    check "upgrade SSH deploy exit 0" eval '[ $DRC -eq 0 ]'
+    check "only VERSION and S98soloist copied" has "$T/deploy.out" "unchanged (hard links), 2 to copy"
+    check "v3 in place" eval '[ "$(cat "$O/VERSION")" = v3 ]'
     [ $BAD -eq 0 ] || show_deploy
     stop_all
 }
@@ -738,14 +865,17 @@ t_deploy_dry_run() {
 }
 
 for t in t_cache_mount_fails t_pulse_never_up t_p2p0_keeps_non_ll t_p2p0_drops_ll_only \
-         t_p2p0_del_failure_reported t_config_is_used t_cp15_restored t_stop_leaves_nothing \
+         t_p2p0_del_failure_reported t_config_is_used t_arm64_leaves_cp15_untouched \
+         t_cp15_restored t_stop_leaves_nothing t_soloist_ctl_helper \
          t_voice_json_escape t_voice_unknown_ignored t_voice_interleaved t_voice_non_llm_route \
          t_voice_log_rotated t_gate_reaps_aplay \
          t_install_fresh t_install_upgrade_keeps_login t_install_broken_kit_changes_nothing \
          t_install_manifest_mismatch t_install_remount_fails_rolls_back t_install_start_fails_rolls_back \
-         t_deploy_upgrade_copies_only_changes t_deploy_first_install_needs_key t_deploy_dry_run \
-         t_cp15_missing_refuses t_cp15_restore_failure_kept t_gate_redacts_key \
+         t_deploy_upgrade_copies_only_changes t_deploy_ssh_fresh_and_upgrade \
+         t_deploy_first_install_needs_key t_deploy_dry_run \
+         t_cp15_missing_refuses t_cp15_restore_failure_kept t_setup_api_key_hides_from_ps t_gate_redacts_key \
          t_install_stage_move_fails_rolls_back t_install_parallel_refused t_install_ro_restore_fails_reported \
+         t_volume_master_default t_volume_pin_mode \
          t_volume_initial_from_alice t_volume_follows_alice t_volume_garbage_ignored; do
     run_test "$t"
 done

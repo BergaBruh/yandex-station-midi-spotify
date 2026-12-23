@@ -1,13 +1,13 @@
 #!/bin/sh
-# Spotify Soloist supervisor for Yandex Station Lite 1 (busybox sh).
-# Started by /etc/init.d/S97soloist. Kill switch for the next start:
+# Spotify Soloist supervisor for Yandex Station Midi (arm64) & Lite (armhf) (busybox sh).
+# Started by /etc/init.d/S98soloist. Kill switch for the next start:
 # touch $O/disabled (a running service still has to be stopped).
-# Order: home network IPv4 -> drop IPv4LL from p2p0 -> cp15_barrier=2 ->
+# Order: home network IPv4 -> drop IPv4LL from p2p0 -> (cp15_barrier=2 if armhf) ->
 # cache tmpfs -> PulseAudio -> (network, clock, DNS) -> Soloist | audio-gate.
 # Refuses to start Soloist without the tmpfs cache, without the PulseAudio
-# socket or with CP15 emulation on. Restarts Soloist on crash (max 5 in a
-# row), never after exit code 10 (build expired). On TERM/INT stops
-# everything and puts cp15_barrier back to the value it had before.
+# socket, or (on armhf) with CP15 emulation on. Restarts Soloist on crash (max 5
+# in a row), never after exit code 10 (build expired). On TERM/INT stops
+# everything cleanly and restores any modified state.
 O=$(cd "$(dirname "$0")" && pwd)
 . "$O/lib.sh"
 setup_env
@@ -39,10 +39,12 @@ drop_ipv4ll() {   # 0 = an IPv4LL address was removed from $P2P_IF
     return $rc
 }
 
-# --- CP15 barrier emulation livelocks Soloist's arm32 code -------------------
-cp15_is_2() { [ "$(cat "$CP15_FILE" 2>/dev/null)" = 2 ]; }
+# --- CP15 barrier emulation livelocks arm32 Soloist; arm64 never needs it ----
+needs_cp15() { [ "$KIT_ARCH" = armhf ] && [ -n "$CP15_FILE" ]; }
+cp15_is_2() { ! needs_cp15 || [ "$(cat "$CP15_FILE" 2>/dev/null)" = 2 ]; }
 
-set_cp15() {   # fail closed: no knob, no saved value or no 2 -> do not start
+set_cp15() {   # fail closed on armhf: no knob, no saved value or no 2 -> do not start
+    needs_cp15 || return 0
     [ -r "$CP15_FILE" ] || { log "no $CP15_FILE"; return 1; }
     if [ ! -s "$RUN/cp15.orig" ]; then
         v=$(cat "$CP15_FILE" 2>/dev/null)
@@ -143,11 +145,13 @@ start_voice() {   # voice control watcher, own process group (setsid)
     log "voice watcher pid=$VPID"
 }
 
-start_vsync() {   # Soloist follows Alice's volume
-    [ "$VOLUME_SYNC" = 1 ] && [ -f "$O/volume-sync.sh" ] || return 0
+need_vsync() { [ "$VOLUME_MODE" = alice ] || [ "$VOLUME_MODE" = pin ]; }
+
+start_vsync() {   # optional volume watcher (alice or pin mode; idle in Midi master mode)
+    need_vsync && [ -f "$O/volume-sync.sh" ] || return 0
     setsid sh "$O/volume-sync.sh" > /dev/null 2>&1 < /dev/null &
     YPID=$!
-    log "volume sync pid=$YPID"
+    log "volume sync ($VOLUME_MODE) pid=$YPID"
 }
 
 stop_vsync() {
@@ -201,7 +205,7 @@ cleanup() {   # cleanup EXIT_CODE
 trap 'cleanup 0' INT TERM
 
 [ -e "$O/disabled" ] && { log "disabled by $O/disabled"; exit 0; }
-log "svc start"
+log "svc start (arch=$KIT_ARCH vol=$VOLUME_MODE)"
 
 i=0
 until ip -4 addr show "$WLAN_IF" 2>/dev/null | grep -q "inet "; do
@@ -210,10 +214,17 @@ done
 log "$WLAN_IF IPv4 after ${i}s"
 
 # dhcpcd puts an IPv4LL address on p2p0 at boot; Soloist then answers mDNS
-# there instead of the LAN. Give it time to appear, then drop it.
+# there instead of the LAN. Right after boot, wait up to P2P_WAIT seconds for it
+# to appear; on manual restarts after boot, drop immediately if present (the
+# main loop still re-checks every 30 s).
 if [ -n "$P2P_IF" ]; then
-    i=0
-    while [ $i -lt "$P2P_WAIT" ]; do drop_ipv4ll && break; sleep 2; i=$((i+2)); done
+    up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+    if [ "${up:-0}" -ge "${P2P_BOOT_WINDOW:-90}" ]; then
+        drop_ipv4ll
+    else
+        i=0
+        while [ $i -lt "$P2P_WAIT" ]; do drop_ipv4ll && break; sleep 2; i=$((i+2)); done
+    fi
 fi
 
 set_cp15 || { log "cannot set $CP15_FILE to 2: Soloist would livelock, not starting"; cleanup 1; }
@@ -233,7 +244,7 @@ while :; do
     rm -f "$PIPE"; mkfifo "$PIPE"
     t0=$(date +%s)
     restart=""
-    sh "$O/run-soloist.sh" -w 127.0.0.1:0 > "$PIPE" 2>&1 < /dev/null &
+    sh "$O/run-soloist.sh" -w "$WS_ADDR" > "$PIPE" 2>&1 < /dev/null &
     SPID=$!
     sh "$O/audio-gate.sh" "$SPID" < "$PIPE" &
     GPID=$!

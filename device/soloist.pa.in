@@ -1,9 +1,10 @@
-# Minimal PulseAudio for Soloist on Yandex Station Lite 1 (yandexmicro).
-# Template: run-pulse.sh replaces @RUN@ with the runtime directory.
-# Debian's time64 libasound cannot talk to kernel 4.9 (SNDRV_PCM_IOCTL_SYNC_PTR
-# fails with ENOTTY), so Pulse never touches ALSA itself: it writes raw PCM into
-# a FIFO and the station's own /usr/bin/aplay plays it into the system "default"
-# (softvol -> dmix), shared with Alice. The card plays 48 kHz only.
-load-module module-pipe-sink file=@RUN@/pcm.fifo sink_name=station format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes
+# Minimal PulseAudio for Soloist on Yandex Station Midi (arm64).
+# Template: run-pulse.sh replaces @RUN@ and @RATE@ from the settings.
+# Host Yandex daemons (maind) are 32-bit armhf and share ALSA dmix (ipc_key 1024),
+# while Soloist + PulseAudio run as native 64-bit arm64. Pulse never touches ALSA
+# directly (avoiding 32/64-bit dmix shm ABI mismatch): it writes raw PCM into a
+# FIFO and the station's own 32-bit /usr/bin/aplay plays it into system "default"
+# (softvol "Master Playback Volume" -> plug -> 4ch 96 kHz dmix), shared with Alice.
+load-module module-pipe-sink file=@RUN@/pcm.fifo sink_name=station format=s16le rate=@RATE@ channels=2 use_system_clock_for_timing=yes
 load-module module-native-protocol-unix socket=@RUN@/pulse/native auth-anonymous=1
 set-default-sink station

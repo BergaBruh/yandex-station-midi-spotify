@@ -3,10 +3,10 @@
 # open only while Soloist is actually playing (busybox sh).
 # Usage: audio-gate.sh <soloist_pid>   (stdin = Soloist's stdout+stderr)
 # Copies Soloist's output into soloist.log (rotated), starts the SYSTEM
-# /usr/bin/aplay (system libasound, same as Alice) reading PulseAudio's
-# pipe-sink FIFO on "playing", and stops it with SIGINT after a short pause,
-# so aplay closes the PCM itself. Never kill -9 aplay automatically: an abrupt
-# death mid-recovery is the suspected cause of the 08.11.2026 dmix stall.
+# /usr/bin/aplay (host 32-bit libasound, same dmix & Master softvol as Alice)
+# reading PulseAudio's pipe-sink FIFO on "playing", and stops it with SIGINT
+# after a short pause so aplay closes the PCM cleanly (releasing it for AirPlay
+# or Bluetooth). Never kill -9 aplay automatically.
 O=$(cd "$(dirname "$0")" && pwd)
 . "$O/lib.sh"
 SPID="$1"
@@ -33,7 +33,13 @@ start_aplay() {
     STOP_AT=0
     reap_aplay || return 0
     [ -p "$FIFO" ] || { log "no fifo, not starting aplay"; return; }
-    setsid "$APLAY" -q -D default -f S16_LE -c 2 -r 48000 -t raw < "$FIFO" &
+    if [ "$AUDIO_PRIO" = 1 ] && command -v chrt >/dev/null 2>&1 && chrt -r 30 true 2>/dev/null; then
+        setsid chrt -r 30 "$APLAY" -q -D "$ALSA_DEVICE" -f S16_LE -c 2 -r "$AUDIO_RATE" -t raw < "$FIFO" &
+    elif [ "$AUDIO_PRIO" = 1 ] && command -v nice >/dev/null 2>&1 && nice -n -10 true 2>/dev/null; then
+        setsid nice -n -10 "$APLAY" -q -D "$ALSA_DEVICE" -f S16_LE -c 2 -r "$AUDIO_RATE" -t raw < "$FIFO" &
+    else
+        setsid "$APLAY" -q -D "$ALSA_DEVICE" -f S16_LE -c 2 -r "$AUDIO_RATE" -t raw < "$FIFO" &
+    fi
     APID=$!
     log "aplay start pid=$APID"
 }

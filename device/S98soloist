@@ -1,18 +1,25 @@
 #!/bin/sh
-# Spotify Soloist autostart (yandex-station-extended, contrib/station-lite-soloist).
-# Runs $O/soloist-svc.sh in the background. install.sh writes the real path.
+# Spotify Soloist autostart for Yandex Station Midi (runs after S94alsa, S97ap2, S97quasar).
+# Runs $O/soloist-svc.sh in the background without holding rcS's /run/logfifo open.
+# install.sh writes the real path into O.
 # Disable the next start without touching rootfs: touch $O/disabled
-# Rollback: S97soloist stop; mount -o remount,rw /; rm /etc/init.d/S97soloist;
+# Rollback: S98soloist stop; mount -o remount,rw /; rm /etc/init.d/S98soloist;
 #           mount -o remount,ro /; rm -rf $O
 O="@O@"
 SVC="$O/soloist-svc.sh"
 RUN=/tmp/soloist-run
 [ -r "$O/lib.sh" ] && . "$O/lib.sh"
 
-svc_pids() {   # exact "sh $SVC" command line, not anything that mentions it
+svc_pids() {   # exact "sh $SVC" supervisor PIDs (skip forked subshells of the same script)
     for f in /proc/[0-9]*/cmdline; do
         case "$(tr '\0' ' ' 2>/dev/null < "$f")" in
-            "sh $SVC "*) p=${f#/proc/}; echo "${p%/cmdline}" ;;
+            "sh $SVC "*)
+                p=${f#/proc/}; p=${p%/cmdline}
+                pp=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $2}')
+                case "$(tr '\0' ' ' 2>/dev/null < "/proc/$pp/cmdline")" in
+                    "sh $SVC "*) continue ;;
+                esac
+                echo "$p" ;;
         esac
     done
 }
@@ -22,6 +29,8 @@ start)
     [ -f "$SVC" ] || exit 0
     [ -n "$(svc_pids)" ] && exit 0
     setsid nohup sh "$SVC" > /dev/null 2>&1 < /dev/null &
+    i=0
+    while [ $i -lt 20 ] && [ -z "$(svc_pids)" ]; do sleep 0.1; i=$((i+1)); done
     ;;
 stop)
     for p in $(svc_pids); do kill -TERM "$p" 2>/dev/null; done
@@ -33,7 +42,7 @@ restart)
     "$0" stop && "$0" start
     ;;
 status)
-    p=$(svc_pids)
+    p=$(svc_pids | tr '\n' ' ' | sed 's/ $//')
     if [ -n "$p" ]; then echo "soloist-svc running: $p"; else echo "soloist-svc not running"; fi
     tail -n 5 "$RUN/svc.log" 2>/dev/null
     ;;

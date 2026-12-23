@@ -1,7 +1,7 @@
 """Tests for build-kit.py: python -m unittest discover -s build/tests
 Fixtures are synthetic but in the real formats: ar .deb with data.tar.xz,
-clearsigned-style InRelease, xz Packages index, ELF32 ARM objects with
-DT_NEEDED / DT_SONAME / DT_RUNPATH, symlink chains as Debian ships them.
+clearsigned-style InRelease, xz Packages index, ELF64 AArch64 and ELF32 ARM
+objects with DT_NEEDED / DT_SONAME / DT_RUNPATH, symlink chains as Debian ships them.
 """
 import hashlib
 import importlib.util
@@ -22,14 +22,43 @@ spec.loader.exec_module(bk)
 DEVICE = os.path.join(HERE, "..", "..", "device")
 
 
-def make_elf(needed=(), soname=None, runpath=None, machine=40, flags=0x05000400):
+def writeb(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def readb(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def make_elf(needed=(), soname=None, runpath=None, arch="arm64", machine=None, flags=None):
     strtab = bytearray(b"\0")
     off = {}
     for s in list(needed) + [x for x in (soname, runpath) if x]:
         off[s] = len(strtab)
         strtab += s.encode() + b"\0"
-    while len(strtab) % 4:
+    while len(strtab) % 8:
         strtab += b"\0"
+    if arch == "arm64":
+        m = 183 if machine is None else machine
+        fl = 0 if flags is None else flags
+        dyn = b"".join(struct.pack("<qQ", 1, off[n]) for n in needed)
+        if soname:
+            dyn += struct.pack("<qQ", 14, off[soname])
+        if runpath:
+            dyn += struct.pack("<qQ", 29, off[runpath])
+        dyn += struct.pack("<qQ", 0, 0)
+        str_off, dyn_off = 64, 64 + len(strtab)
+        shoff = dyn_off + len(dyn)
+        hdr = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+            "<HHIQQQIHHHHHH", 3, m, 1, 0, 0, shoff, fl, 64, 56, 0, 64, 3, 0)
+        sh = struct.pack("<IIQQQQIIQQ", *[0] * 10)
+        sh += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
+        sh += struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0, dyn_off, len(dyn), 1, 0, 8, 16)
+        return hdr + bytes(strtab) + dyn + sh
+    m = 40 if machine is None else machine
+    fl = 0x05000400 if flags is None else flags
     dyn = b"".join(struct.pack("<iI", 1, off[n]) for n in needed)
     if soname:
         dyn += struct.pack("<iI", 14, off[soname])
@@ -39,7 +68,7 @@ def make_elf(needed=(), soname=None, runpath=None, machine=40, flags=0x05000400)
     str_off, dyn_off = 52, 52 + len(strtab)
     shoff = dyn_off + len(dyn)
     hdr = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack(
-        "<HHIIIIIHHHHHH", 3, machine, 1, 0, 0, shoff, flags, 52, 32, 0, 40, 3, 0)
+        "<HHIIIIIHHHHHH", 3, m, 1, 0, 0, shoff, fl, 52, 32, 0, 40, 3, 0)
     sh = struct.pack("<10I", *[0] * 10)
     sh += struct.pack("<10I", 0, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
     sh += struct.pack("<10I", 0, 6, 0, 0, dyn_off, len(dyn), 1, 0, 4, 8)
@@ -69,8 +98,8 @@ def make_deb(files=None, links=None, comp="xz"):
     return out
 
 
-def stanza(pkg, ver, depends="", provides="", filename=None, data=b""):
-    s = f"Package: {pkg}\nVersion: {ver}\nArchitecture: armhf\n"
+def stanza(pkg, ver, depends="", provides="", filename=None, data=b"", arch="arm64"):
+    s = f"Package: {pkg}\nVersion: {ver}\nArchitecture: {arch}\n"
     if depends:
         s += f"Depends: {depends}\n"
     if provides:
@@ -103,16 +132,12 @@ class ResolveTests(unittest.TestCase):
     def idx(self, *stanzas):
         return bk.Index("\n".join(stanzas))
 
-    # Requirement: a version constraint the index cannot meet stops the build
-    # (the old resolve.py ignored versions and went on).
     def test_unsatisfiable_version_is_an_error(self):
         i = self.idx(stanza("a", "1", "b (>= 2.0)"), stanza("b", "1.5"))
         with self.assertRaises(bk.BuildError) as e:
             bk.resolve(i, ["a"])
         self.assertIn("b (>= 2.0)", str(e.exception))
 
-    # Requirement: with alternatives, the first one that is satisfiable wins
-    # (the old resolver took the first one that merely existed).
     def test_alternative_skips_unsatisfiable_first(self):
         i = self.idx(stanza("a", "1", "x (>= 3) | y"), stanza("x", "2"), stanza("y", "1"))
         self.assertEqual(sorted(bk.resolve(i, ["a"])), ["a", "y"])
@@ -137,33 +162,30 @@ class ResolveTests(unittest.TestCase):
 
 
 class ExtractTests(Tmp):
-    # Requirement: a second build starts from a clean tree; links and files of
-    # packages that are no longer in the set must not survive (the old debx.py
-    # appended to _symlinks.tsv on every run).
     def test_rebuild_starts_clean(self):
         d1 = os.path.join(self.d, "one.deb")
         d2 = os.path.join(self.d, "two.deb")
-        open(d1, "wb").write(make_deb({"usr/lib/arm-linux-gnueabihf/libold.so.1.0": b"x"},
-                                      {"usr/lib/arm-linux-gnueabihf/libold.so.1": "libold.so.1.0"}))
-        open(d2, "wb").write(make_deb({"usr/lib/arm-linux-gnueabihf/libnew.so.2": b"y"}))
+        writeb(d1, make_deb({"usr/lib/aarch64-linux-gnu/libold.so.1.0": b"x"},
+                            {"usr/lib/aarch64-linux-gnu/libold.so.1": "libold.so.1.0"}))
+        writeb(d2, make_deb({"usr/lib/aarch64-linux-gnu/libnew.so.2": b"y"}))
         root = os.path.join(self.d, "root")
         bk.extract([d1], root)
         links = bk.extract([d2], root)
-        self.assertNotIn("/usr/lib/arm-linux-gnueabihf/libold.so.1", links)
-        self.assertFalse(os.path.exists(os.path.join(root, "usr/lib/arm-linux-gnueabihf/libold.so.1.0")))
+        self.assertNotIn("/usr/lib/aarch64-linux-gnu/libold.so.1", links)
+        self.assertFalse(os.path.exists(os.path.join(root, "usr/lib/aarch64-linux-gnu/libold.so.1.0")))
 
     def test_only_libraries_and_pulseaudio_extracted(self):
         deb = os.path.join(self.d, "p.deb")
-        open(deb, "wb").write(make_deb({"usr/share/doc/p/copyright": b"c", "usr/bin/pulseaudio": b"p",
-                                        "usr/bin/pactl": b"t", "usr/lib/arm-linux-gnueabihf/libp.so.0": b"l"}))
+        writeb(deb, make_deb({"usr/share/doc/p/copyright": b"c", "usr/bin/pulseaudio": b"p",
+                              "usr/bin/pactl": b"t", "usr/lib/aarch64-linux-gnu/libp.so.0": b"l"}))
         root = os.path.join(self.d, "root")
         bk.extract([deb], root)
         got = sorted(str(p.relative_to(root)).replace(os.sep, "/") for p in pathlib.Path(root).rglob("*") if p.is_file())
-        self.assertEqual(got, ["usr/bin/pulseaudio", "usr/lib/arm-linux-gnueabihf/libp.so.0"])
+        self.assertEqual(got, ["usr/bin/pulseaudio", "usr/lib/aarch64-linux-gnu/libp.so.0"])
 
     def test_gz_data_member(self):
         deb = os.path.join(self.d, "g.deb")
-        open(deb, "wb").write(make_deb({"usr/lib/libg.so.1": b"g"}, comp="gz"))
+        writeb(deb, make_deb({"usr/lib/libg.so.1": b"g"}, comp="gz"))
         bk.extract([deb], os.path.join(self.d, "root"))
         self.assertTrue(os.path.isfile(os.path.join(self.d, "root/usr/lib/libg.so.1")))
 
@@ -174,43 +196,45 @@ class ElfTests(Tmp):
         for p, data in files.items():
             h = os.path.join(r, *p.strip("/").split("/"))
             os.makedirs(os.path.dirname(h), exist_ok=True)
-            open(h, "wb").write(data)
+            writeb(h, data)
         return bk.Root(r, links or {})
 
     def entry(self, data):
         p = os.path.join(self.d, "entry.bin")
-        open(p, "wb").write(data)
+        writeb(p, data)
         return [("soloist", None, p)]
 
-    # Requirement: an unresolved library stops the build and is named (the old
-    # elfclosure.py printed it and exited 0, leaving a kit that cannot start).
     def test_unresolved_is_an_error(self):
-        r = self.root({"/usr/lib/arm-linux-gnueabihf/libc.so.6": make_elf(soname="libc.so.6")})
+        r = self.root({"/usr/lib/aarch64-linux-gnu/libc.so.6": make_elf(soname="libc.so.6")})
         with self.assertRaises(bk.BuildError) as e:
-            bk.elf_closure(r, self.entry(make_elf(["libc.so.6", "libpulse.so.0"])))
+            bk.elf_closure(r, self.entry(make_elf(["libc.so.6", "libpulse.so.0"])), arch="arm64")
         self.assertIn("libpulse.so.0 (needed by soloist)", str(e.exception))
 
-    # Requirement: libraries are found through Debian's symlink chains and
-    # through RUNPATH (pulse modules live in a versioned directory).
-    def test_symlink_chain_and_runpath(self):
+    def test_symlink_chain_and_runpath_arm64(self):
         mod = "/usr/lib/pulse-17.0+dfsg1/modules"
         r = self.root({
-            "/usr/lib/arm-linux-gnueabihf/libpulse.so.0.24.3": make_elf(["libc.so.6"], soname="libpulse.so.0"),
-            "/usr/lib/arm-linux-gnueabihf/libc.so.6": make_elf(soname="libc.so.6"),
+            "/usr/lib/aarch64-linux-gnu/libpulse.so.0.24.3": make_elf(["libc.so.6"], soname="libpulse.so.0"),
+            "/usr/lib/aarch64-linux-gnu/libc.so.6": make_elf(soname="libc.so.6"),
             mod + "/libprotocol-native.so": make_elf(["libc.so.6"]),
             mod + "/module-native-protocol-unix.so": make_elf(["libprotocol-native.so"], runpath=mod),
-        }, {"/usr/lib/arm-linux-gnueabihf/libpulse.so.0": "libpulse.so.0.24.3"})
+        }, {"/usr/lib/aarch64-linux-gnu/libpulse.so.0": "libpulse.so.0.24.3"})
         libs = bk.elf_closure(r, self.entry(make_elf(["libpulse.so.0"])) +
                               [("m", mod + "/module-native-protocol-unix.so",
-                                os.path.join(r.root, *(mod + "/module-native-protocol-unix.so").strip("/").split("/")))])
+                                os.path.join(r.root, *(mod + "/module-native-protocol-unix.so").strip("/").split("/")))],
+                              arch="arm64")
         self.assertEqual(sorted(libs), ["libc.so.6", "libprotocol-native.so", "libpulse.so.0"])
         self.assertTrue(libs["libpulse.so.0"].endswith("libpulse.so.0.24.3"))
 
     def test_wrong_architecture_rejected(self):
+        # arm32 binary rejected when building arm64
         with self.assertRaises(bk.BuildError):
-            bk.elf_closure(self.root({}), self.entry(make_elf(machine=183)))  # aarch64
+            bk.elf_closure(self.root({}), self.entry(make_elf(arch="armhf")), arch="arm64")
+        # aarch64 binary rejected when building armhf
         with self.assertRaises(bk.BuildError):
-            bk.elf_closure(self.root({}), self.entry(make_elf(flags=0x05000200)))  # soft-float
+            bk.elf_closure(self.root({}), self.entry(make_elf(arch="arm64")), arch="armhf")
+        # soft-float ARM rejected for armhf
+        with self.assertRaises(bk.BuildError):
+            bk.elf_closure(self.root({}), self.entry(make_elf(arch="armhf", flags=0x05000200)), arch="armhf")
 
     def test_modules_dir_found_by_glob(self):
         r = self.root({"/usr/lib/pulse-18.1/modules/module-pipe-sink.so": make_elf()})
@@ -218,84 +242,97 @@ class ElfTests(Tmp):
 
 
 class EndToEndTests(Tmp):
-    """Fake Debian mirror on file://, full build into a kit."""
+    """Fake Debian mirror on file://, full build into a kit (arm64 default & armhf)."""
 
-    def test_full_build(self):
-        m = os.path.join(self.d, "mirror")
+    def _run_mirror_build(self, arch):
+        ac = bk.ARCHES[arch]
+        L = ac["lib_dirs"][0].lstrip("/")
+        loader = ac["loader"]
+        m = os.path.join(self.d, f"mirror-{arch}")
         mod = "usr/lib/pulse-17.0+dfsg1/modules"
-        L = "usr/lib/arm-linux-gnueabihf"
         debs = {
-            "libc6": make_deb({f"{L}/libc.so.6": make_elf(["ld-linux-armhf.so.3"], soname="libc.so.6"),
-                               f"{L}/ld-linux-armhf.so.3": make_elf(soname="ld-linux-armhf.so.3")},
-                              {"usr/lib/ld-linux-armhf.so.3": "arm-linux-gnueabihf/ld-linux-armhf.so.3"}),
-            "libgcc-s1": make_deb({f"{L}/libgcc_s.so.1": make_elf(["libc.so.6"], soname="libgcc_s.so.1")}),
-            "libpulse0": make_deb({f"{L}/libpulse.so.0.24.3": make_elf(["libc.so.6"], soname="libpulse.so.0")},
+            "libc6": make_deb({f"{L}/libc.so.6": make_elf([loader], soname="libc.so.6", arch=arch),
+                               f"{L}/{loader}": make_elf(soname=loader, arch=arch)},
+                              {f"usr/lib/{loader}": f"{L.split('/')[-1]}/{loader}"}),
+            "libgcc-s1": make_deb({f"{L}/libgcc_s.so.1": make_elf(["libc.so.6"], soname="libgcc_s.so.1", arch=arch)}),
+            "libatomic1": make_deb({f"{L}/libatomic.so.1": make_elf(["libc.so.6"], soname="libatomic.so.1", arch=arch)}),
+            "libpulse0": make_deb({f"{L}/libpulse.so.0.24.3": make_elf(["libc.so.6"], soname="libpulse.so.0", arch=arch)},
                                   {f"{L}/libpulse.so.0": "libpulse.so.0.24.3"}),
-            "pulseaudio": make_deb({"usr/bin/pulseaudio": make_elf(["libpulse.so.0", "libc.so.6"]),
-                                    f"{mod}/module-pipe-sink.so": make_elf(["libc.so.6"]),
-                                    f"{mod}/module-native-protocol-unix.so": make_elf(["libc.so.6"]),
+            "pulseaudio": make_deb({"usr/bin/pulseaudio": make_elf(["libc.so.6"], arch=arch),
+                                    f"{mod}/module-pipe-sink.so": make_elf(["libc.so.6"], arch=arch),
+                                    f"{mod}/module-native-protocol-unix.so": make_elf(["libc.so.6"], arch=arch),
                                     "usr/share/doc/pulseaudio/README": b"doc"}),
         }
-        deps = {"libc6": "libgcc-s1", "libgcc-s1": "libc6 (>= 2.35)", "libpulse0": "libc6 (>= 2.38)", "pulseaudio": "libpulse0 (= 17.0+dfsg1-2), adduser"}
-        vers = {"libc6": "2.41-12", "libgcc-s1": "14.2.0-19", "libpulse0": "17.0+dfsg1-2", "pulseaudio": "17.0+dfsg1-2"}
+        deps = {"libc6": "libgcc-s1", "libgcc-s1": "libc6 (>= 2.35)", "libatomic1": "libc6 (>= 2.35)",
+                "libpulse0": "libc6 (>= 2.38)", "pulseaudio": "libpulse0 (= 17.0+dfsg1-2), adduser"}
+        vers = {"libc6": "2.41-12", "libgcc-s1": "14.2.0-19", "libatomic1": "14.2.0-19",
+                "libpulse0": "17.0+dfsg1-2", "pulseaudio": "17.0+dfsg1-2"}
         os.makedirs(os.path.join(m, "pool"))
         text = ""
         for n, data in debs.items():
-            open(os.path.join(m, "pool", n + ".deb"), "wb").write(data)
-            text += stanza(n, vers[n], deps[n], data=data) + "\n"
+            writeb(os.path.join(m, "pool", n + ".deb"), data)
+            text += stanza(n, vers[n], deps[n], data=data, arch=arch) + "\n"
         xz = lzma.compress(text.encode())
-        ddir = os.path.join(m, "dists", "trixie", "main", "binary-armhf")
+        ddir = os.path.join(m, "dists", "trixie", "main", f"binary-{arch}")
         os.makedirs(ddir)
-        open(os.path.join(ddir, "Packages.xz"), "wb").write(xz)
+        writeb(os.path.join(ddir, "Packages.xz"), xz)
         rel = ("Origin: Debian\nVersion: 13.7\nDate: Sat, 12 Sep 2026 07:55:41 UTC\nSHA256:\n"
-               f" {hashlib.sha256(xz).hexdigest()} {len(xz)} main/binary-armhf/Packages.xz\n")
-        open(os.path.join(m, "dists", "trixie", "InRelease"), "w", newline="\n").write(
-            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + rel +
-            "-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
-        sol = os.path.join(self.d, "soloist")
-        open(sol, "wb").write(make_elf(["libpulse.so.0", "libc.so.6"]) + b"\0libasound.so.2\0")
-        out = os.path.join(self.d, "kit")
-        rc = bk.main(["--out", out, "--cache", os.path.join(self.d, "cache"),
+               f" {hashlib.sha256(xz).hexdigest()} {len(xz)} main/binary-{arch}/Packages.xz\n")
+        with open(os.path.join(m, "dists", "trixie", "InRelease"), "w", newline="\n") as f:
+            f.write("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + rel +
+                    "-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
+        sol = os.path.join(self.d, f"soloist-{arch}")
+        # Simulate real arm64 soloist: links libatomic + libc, dlopens libpulse.so.0 (not in DT_NEEDED)
+        writeb(sol, make_elf(["libatomic.so.1", "libc.so.6"], arch=arch) + b"\0libpulse.so.0\0libpipewire-0.3.so.0\0")
+        out = os.path.join(self.d, f"kit-{arch}")
+        rc = bk.main(["--arch", arch, "--out", out, "--cache", os.path.join(self.d, f"cache-{arch}"),
                       "--mirror", pathlib.Path(m).as_uri(), "--soloist", sol, "--device-dir", DEVICE])
         self.assertEqual(rc, 0)
         files = sorted(str(p.relative_to(out)).replace(os.sep, "/") for p in pathlib.Path(out).rglob("*") if p.is_file())
-        for f in ["bin/soloist", "bin/pulseaudio", "lib/libc.so.6", "lib/ld-linux-armhf.so.3",
-                  "lib/libpulse.so.0", "lib/libgcc_s.so.1", "modules/module-pipe-sink.so", "modules/module-native-protocol-unix.so",
-                  "etc/soloist.pa.in", "soloist-svc.sh", "install.sh", "S97soloist", "MANIFEST.sha256"]:
+        for f in ["bin/soloist", "bin/pulseaudio", "lib/libc.so.6", f"lib/{loader}",
+                  "lib/libatomic.so.1", "lib/libpulse.so.0", "lib/libgcc_s.so.1",
+                  "modules/module-pipe-sink.so", "modules/module-native-protocol-unix.so",
+                  "etc/soloist.pa.in", "soloist-svc.sh", "soloist-ctl.sh", "install.sh",
+                  "S98soloist", "MANIFEST.sha256"]:
             self.assertIn(f, files)
         self.assertNotIn("etc/api.key", files)
-        manifest = open(os.path.join(out, "MANIFEST.sha256")).read().splitlines()
+        manifest = readb(os.path.join(out, "MANIFEST.sha256")).decode().splitlines()
         for line in manifest:
             h, p = line.split("  ", 1)
-            self.assertEqual(hashlib.sha256(open(os.path.join(out, p), "rb").read()).hexdigest(), h)
+            self.assertEqual(hashlib.sha256(readb(os.path.join(out, p))).hexdigest(), h)
         self.assertEqual(len(manifest), len(files) - 1)
         for f in files:
-            if f.endswith(".sh") or f == "S97soloist":
-                self.assertNotIn(b"\r\n", open(os.path.join(out, f), "rb").read(), f)
-        # Requirement: a pinned Soloist SHA256 that does not match stops the build.
-        rc = bk.main(["--out", out + "2", "--cache", os.path.join(self.d, "cache"),
+            if f.endswith(".sh") or f == "S98soloist":
+                self.assertNotIn(b"\r\n", readb(os.path.join(out, f)), f)
+        # Pinned Soloist SHA256 mismatch stops the build
+        rc = bk.main(["--arch", arch, "--out", out + "2", "--cache", os.path.join(self.d, f"cache-{arch}"),
                       "--mirror", pathlib.Path(m).as_uri(), "--soloist", sol, "--device-dir", DEVICE,
                       "--soloist-sha256", "0" * 64])
         self.assertEqual(rc, 1)
         self.assertFalse(os.path.exists(out + "2"))
 
-    # Requirement: the shipped kit is checked as laid out: an ELF whose
-    # DT_NEEDED is not in lib/ fails the build.
+    def test_full_build_arm64(self):
+        self._run_mirror_build("arm64")
+
+    def test_full_build_armhf(self):
+        self._run_mirror_build("armhf")
+
     def test_verify_kit_finds_missing_lib(self):
         out = os.path.join(self.d, "kit")
         for d in ("bin", "lib", "modules"):
             os.makedirs(os.path.join(out, d))
-        open(os.path.join(out, "bin", "soloist"), "wb").write(make_elf(["libc.so.6", "libgone.so.1"]))
-        open(os.path.join(out, "lib", "libc.so.6"), "wb").write(make_elf(soname="libc.so.6"))
+        writeb(os.path.join(out, "bin", "soloist"), make_elf(["libc.so.6", "libgone.so.1"]))
+        writeb(os.path.join(out, "lib", "libc.so.6"), make_elf(soname="libc.so.6"))
+        writeb(os.path.join(out, "lib", "ld-linux-aarch64.so.1"), make_elf(soname="ld-linux-aarch64.so.1"))
         with self.assertRaises(bk.BuildError) as e:
-            bk.verify_kit(out)
+            bk.verify_kit(out, "arm64")
         self.assertIn("bin/soloist -> libgone.so.1", str(e.exception))
 
     def test_tampered_deb_rejected(self):
         m = os.path.join(self.d, "mirror")
         good = make_deb({"usr/lib/libc.so.6": make_elf()})
         os.makedirs(os.path.join(m, "pool"))
-        open(os.path.join(m, "pool", "libc6.deb"), "wb").write(good + b"tampered")
+        writeb(os.path.join(m, "pool", "libc6.deb"), good + b"tampered")
         st = bk.parse_stanzas(stanza("libc6", "2.41-12", data=good))[0]
         with self.assertRaises(bk.BuildError) as e:
             bk.download_debs(pathlib.Path(m).as_uri(), {"libc6": st}, os.path.join(self.d, "c"))

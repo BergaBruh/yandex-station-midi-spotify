@@ -23,7 +23,10 @@ M = [
     ]),
     ("config: hard-coded wlan0 and name", "t_config_is_used", [
         ("soloist-svc.sh", 'ip -4 addr show "$WLAN_IF"', "ip -4 addr show wlan0"),
-        ("run-soloist.sh", '-n "$DEVICE_NAME"', '-n "Станция Лайт"'),
+        ("run-soloist.sh", '-n "$DEVICE_NAME"', '-n "Станция Миди"'),
+    ]),
+    ("arm64: still mutates cp15_barrier", "t_arm64_leaves_cp15_untouched", [
+        ("soloist-svc.sh", 'needs_cp15() { [ "$KIT_ARCH" = armhf ] && [ -n "$CP15_FILE" ]; }', 'needs_cp15() { [ -n "$CP15_FILE" ]; }'),
     ]),
     ("cp15: always back to 1", "t_cp15_restored", [
         ("soloist-svc.sh", '{ echo "$v" > "$CP15_FILE"; } 2>/dev/null', '{ echo 1 > "$CP15_FILE"; } 2>/dev/null'),
@@ -71,21 +74,24 @@ M = [
     ("install: read-only restore not checked", "t_install_ro_restore_fails_reported", [
         ("install.sh", '    root_is_ro && return 0\n    say "rootfs is still read-write"\n    return 1', '    return 0'),
     ]),
-    ("volume: Soloist starts at its own default", "t_volume_initial_from_alice", [
-        ("run-soloist.sh", 'if [ "$VOLUME_SYNC" = 1 ] && v=$(alice_volume); then INITIAL="-i $v"; fi', ':'),
+    ("volume: master mode does not pass -i 100", "t_volume_master_default", [
+        ("run-soloist.sh", '[ -n "$SOLOIST_INITIAL_VOLUME" ] && INITIAL="-i $SOLOIST_INITIAL_VOLUME" ;;', 'INITIAL="" ;;'),
     ]),
-    ("volume: Alice's level passed unscaled", "t_volume_follows_alice", [
+    ("volume: pin mode does not pin back to 100", "t_volume_pin_mode", [
+        ("volume-sync.sh", 'if ldr "$O/bin/soloist" ctl volume "$target" -D "$O/data" > /dev/null 2>&1; then', 'if false; then'),
+    ]),
+    ("volume: Soloist starts at its own default (alice mode)", "t_volume_initial_from_alice", [
+        ("run-soloist.sh", 'if v=$(alice_volume); then INITIAL="-i $v"; fi ;;', ': ;;'),
+    ]),
+    ("volume: Alice's level passed unscaled (alice mode)", "t_volume_follows_alice", [
         ("lib.sh", 'echo $(( v * 100 / ALICE_VOLUME_MAX ))', 'echo "$v"'),
     ]),
-    ("volume: garbage not rejected", "t_volume_garbage_ignored", [
+    ("volume: garbage not rejected (alice mode)", "t_volume_garbage_ignored", [
         ("lib.sh", "    case \"$v\" in ''|*[!0-9]*) return 1 ;; esac\n", "    [ -n \"$v\" ] || return 1\n"),
     ]),
     ("svc: pending sleep outlives the stop", "t_stop_leaves_nothing", [
         ("soloist-svc.sh", '    end_nap\n    log "stopping"', '    log "stopping"'),
     ]),
-    # Not a mutant: "dead aplay not reaped" (Codex) does not reproduce - busybox
-    # ash 1.35 collects finished background jobs itself; t_gate_reaps_aplay stays
-    # green without reap_aplay and is kept only as a regression guard.
 ]
 
 bad = 0
